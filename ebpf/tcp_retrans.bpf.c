@@ -24,10 +24,28 @@ struct {
     __type(value, __u64);
 } retrans_count SEC(".maps");
 
+/*
+ * Tracepoint record layout for tcp_retransmit_skb.
+ *
+ * In older kernels (e.g. 5.x), the raw tracepoint struct was named
+ * trace_event_raw_tcp_retransmit_skb.
+ * In newer kernels (e.g. 6.x/7.x), the tracepoint was grouped into an event
+ * class, changing the struct name to trace_event_raw_tcp_event_sk_skb.
+ *
+ * To remain fully portable and compile on all kernels, we define a local layout
+ * matching the tracepoint arguments binary format (trace_entry pad followed by
+ * the sock pointer 'skaddr'). We only need 'skaddr' to resolve the socket.
+ */
+struct trace_event_raw_tcp_retransmit_skb_local {
+    __u64 pad;
+    const void *skaddr;
+    const void *skbaddr;
+};
+
 /* ── Tracepoint ──────────────────────────────────────────────────── */
 
 SEC("tracepoint/tcp/tcp_retransmit_skb")
-int tp_tcp_retransmit(struct trace_event_raw_tcp_retransmit_skb *ctx)
+int tp_tcp_retransmit(struct trace_event_raw_tcp_retransmit_skb_local *ctx)
 {
     struct tcp_retrans_event *e;
     e = bpf_ringbuf_reserve(&retrans_events, sizeof(*e), 0);
