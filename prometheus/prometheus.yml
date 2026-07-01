@@ -1,0 +1,35 @@
+# Prometheus configuration for dc-monitoring
+#
+# The collector (dc_monitor) runs with network_mode: host, so it binds
+# directly to the host's network at port 9900.
+#
+# Prometheus runs on a bridge network.  The target host.docker.internal
+# resolves to the host's internal IP via the extra_hosts entry in
+# docker-compose.yml (host-gateway).  This works on all Linux hosts
+# with Docker Engine ≥ 20.10 regardless of the Docker bridge subnet.
+
+global:
+  scrape_interval:     5s
+  evaluation_interval: 5s
+  scrape_timeout:      4s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
+
+rule_files:
+  - "alerts.yml"
+
+scrape_configs:
+  # dc_monitor collector – host-networked, reachable via host-gateway
+  - job_name: "dc_monitor"
+    static_configs:
+      - targets: ["host.docker.internal:9900"]
+    metrics_path: /metrics
+
+  # AI anomaly detector – bridge-networked service
+  - job_name: "ai_detector"
+    static_configs:
+      - targets: ["ai_detector:9901"]
+    metrics_path: /metrics

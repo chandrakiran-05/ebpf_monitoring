@@ -1,0 +1,115 @@
+# ─────────────────────────────────────────────────────────────────────
+# dc-monitoring – full stack
+# eBPF Collector → Prometheus → Grafana → AI Anomaly Detector
+#
+# Usage:
+#   docker compose up          # auto-detects interface, uses defaults
+#   docker compose up -e MONITOR_IFACE=eth0   # pin a specific interface
+#
+# The collector container uses network_mode: host so it can attach
+# XDP/TC hooks to the host's real network interfaces.  Prometheus reaches
+# the collector metrics endpoint via host.docker.internal (resolved to
+# the host's internal IP by the host-gateway extra_hosts entry).
+# ─────────────────────────────────────────────────────────────────────
+
+networks:
+  monitoring:
+    driver: bridge
+
+volumes:
+  prometheus_data:
+  grafana_data:
+
+services:
+
+  # ── eBPF Collector ─────────────────────────────────────────────────
+  dc_monitor:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.collector
+    container_name: dc_monitor
+    privileged: true              # Required for eBPF + XDP + TC
+    network_mode: host            # Must share host network for XDP/TC
+    pid: host                     # Share PID namespace for process metrics
+    volumes:
+      - /sys/kernel/btf:/sys/kernel/btf:ro
+      - /sys/fs/bpf:/sys/fs/bpf
+      - /proc:/proc:ro
+      - /sys/kernel/tracing:/sys/kernel/tracing:ro
+      - /sys/kernel/debug:/sys/kernel/debug:ro
+    environment:
+      # Leave MONITOR_IFACE empty to auto-detect from the host routing table.
+      # Set it explicitly to pin a specific interface, e.g.:
+      #   MONITOR_IFACE=eth0
+      - MONITOR_IFACE=${MONITOR_IFACE:-}
+      - MONITOR_PORT=${MONITOR_PORT:-9900}
+      - MONITOR_POLL_MS=${MONITOR_POLL_MS:-1000}
+      - MONITOR_VERBOSE=${MONITOR_VERBOSE:-}
+    # No 'command:' here — the entrypoint script resolves the interface
+    # and builds the argument list at container start.
+    restart: unless-stopped
+
+  # ── Prometheus ─────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      - "--web.enable-lifecycle"
+    # host-gateway allows Prometheus (on bridge network) to reach the
+    # collector which is bound to the host network (network_mode: host).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  # ── Grafana ────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=dc_monitor_2024
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/dashboards/dc_monitoring.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    networks:
+      - monitoring
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  # ── AI Anomaly Detector ────────────────────────────────────────────
+  ai_detector:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ai
+    container_name: ai_detector
+    ports:
+      - "9901:9901"
+    environment:
+      - PROMETHEUS_URL=http://prometheus:9090
+      - SCRAPE_INTERVAL=5
+      - EXPORT_PORT=9901
+      - WINDOW_SIZE=100
+      - CONTAMINATION=0.05
+      - LOG_LEVEL=INFO
+    networks:
+      - monitoring
+    depends_on:
+      - prometheus
+    restart: unless-stopped

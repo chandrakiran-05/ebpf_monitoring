@@ -1,0 +1,54 @@
+groups:
+  - name: dc_monitoring_alerts
+    interval: 10s
+    rules:
+
+      # High packet drop rate
+      - alert: HighPacketDropRate
+        expr: rate(dc_net_packet_drops_total[1m]) > 100
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "High packet drop rate detected"
+          description: "Packet drops > 100/s for 30s (current: {{ $value }})"
+
+      # TCP retransmissions spike
+      - alert: TCPRetransmitSpike
+        expr: rate(dc_tcp_retransmits_total[1m]) > 50
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "TCP retransmission spike"
+          description: "TCP retransmits > 50/s (current: {{ $value }})"
+
+      # High CPU utilisation (any core)
+      - alert: HighCPUUtilisation
+        expr: dc_cpu_utilization > 0.90
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CPU core {{ $labels.cpu }} > 90%"
+          description: "CPU {{ $labels.cpu }} at {{ $value | humanizePercentage }}"
+
+      # High network latency P99
+      - alert: HighNetworkLatency
+        expr: dc_net_latency_p99_ns > 10000000
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Network P99 latency > 10ms"
+          description: "P99 latency: {{ $value | humanizeDuration }}"
+
+      # Major page faults
+      - alert: MajorPageFaults
+        expr: rate(dc_page_faults_major_total[1m]) > 1000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High major page fault rate"
+          description: "Major page faults > 1000/s ({{ $value }})"

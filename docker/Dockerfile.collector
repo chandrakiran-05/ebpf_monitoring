@@ -1,0 +1,200 @@
+# ── Stage 1: Builder ──────────────────────────────────────────────────
+#
+# Builds entirely inside Docker — no host make/toolchain needed.
+# The user only needs:  docker compose up
+#
+# Build steps (all performed here, no Makefile required):
+#   1. Install build dependencies
+#   2. Auto-detect target arch for BPF (x86_64 → x86, aarch64 → arm64, …)
+#   3. Generate vmlinux.h from the builder kernel's BTF
+#      (CO-RE relocations adapt the BPF bytecode to the *running* host
+#       kernel at load time — this is what CO-RE was designed for)
+#   4. Compile each eBPF .bpf.c → .bpf.o with clang
+#   5. Strip debug info from BPF objects (llvm-strip)
+#   6. Generate skeleton headers with bpftool
+#   7. Compile userspace C sources with gcc
+#   8. Link the final binary
+
+FROM ubuntu:24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# ── Install build toolchain ───────────────────────────────────────────
+# Note: linux-tools-generic supplies bpftool; we extract the actual
+# binary (not the wrapper script) via find -type f below.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang          \
+        llvm           \
+        libelf-dev     \
+        libbpf-dev     \
+        linux-headers-generic \
+        linux-tools-generic   \
+        linux-tools-common    \
+        build-essential       \
+        pkg-config            \
+        iproute2              \
+        ca-certificates       \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Ensure bpftool is callable without version-wrapper issues ─────────
+# Problem: linux-tools-generic installs a WRAPPER SCRIPT at /usr/bin/bpftool
+# that does: exec /usr/lib/linux-tools/$(uname -r)/bpftool "$@"
+# Inside a Docker build layer, uname -r returns the HOST kernel version.
+# If the host kernel (e.g. 7.0.0-22) differs from the package version
+# (e.g. 6.8.0-134), the wrapper exits with code 2 — the build fails.
+#
+# Fix strategy:
+#   1. find -L /usr/lib/linux-tools -name bpftool -executable
+#      (-L follows symlinks; -executable avoids matching .py wrappers)
+#      This finds the actual ELF binary, e.g.:
+#        /usr/lib/linux-tools/6.8.0-134/bpftool
+#   2. cp it to /usr/local/bin/bpftool
+#      (cp breaks the symlink chain — /usr/local/bin/bpftool IS the ELF)
+#   3. Verify by calling /usr/local/bin/bpftool version DIRECTLY
+#      (never through /usr/bin/bpftool which is the broken wrapper)
+#   4. If find returns nothing, use dpkg to locate it via the package manifest
+RUN set -e; \
+    actual=$(find -L /usr/lib/linux-tools -name bpftool -executable 2>/dev/null | head -1); \
+    if [ -z "$actual" ]; then \
+        echo "[bpftool] find returned nothing, trying dpkg manifest..."; \
+        pkg=$(dpkg -l 'linux-tools-[0-9]*' 2>/dev/null | awk '/^ii/{print $2}' | grep -v generic | head -1); \
+        if [ -n "$pkg" ]; then \
+            actual=$(dpkg -L "$pkg" 2>/dev/null | grep '/bpftool$' | head -1); \
+            echo "[bpftool] dpkg found: $actual (from $pkg)"; \
+        fi; \
+    fi; \
+    if [ -z "$actual" ] || [ ! -x "$actual" ]; then \
+        echo "[bpftool] ERROR: could not locate bpftool ELF binary"; \
+        echo "[bpftool] Installed linux-tools packages:"; \
+        dpkg -l 'linux-tools-*' 2>/dev/null || true; \
+        echo "[bpftool] Files under /usr/lib/linux-tools/:"; \
+        find /usr/lib/linux-tools -ls 2>/dev/null || true; \
+        exit 1; \
+    fi; \
+    echo "[bpftool] using binary: $actual"; \
+    cp "$actual" /usr/local/bin/bpftool; \
+    chmod +x /usr/local/bin/bpftool; \
+    echo "[bpftool] version: $(/usr/local/bin/bpftool version 2>&1 | head -2)"
+
+WORKDIR /build
+
+# ── Copy sources ──────────────────────────────────────────────────────
+COPY include/ include/
+COPY ebpf/    ebpf/
+COPY src/     src/
+
+# ── Detect build architecture ─────────────────────────────────────────
+# Maps uname -m → BPF target arch flag and multiarch include path.
+# Writes to /build/.build_env which subsequent RUN steps source.
+RUN set -e; \
+    ARCH=$(uname -m); \
+    case "$ARCH" in \
+        x86_64)  BPF_ARCH=x86;     BPF_TARGET=x86_64-linux-gnu      ;; \
+        aarch64) BPF_ARCH=arm64;   BPF_TARGET=aarch64-linux-gnu      ;; \
+        armv7l)  BPF_ARCH=arm;     BPF_TARGET=arm-linux-gnueabihf    ;; \
+        riscv64) BPF_ARCH=riscv64; BPF_TARGET=riscv64-linux-gnu      ;; \
+        s390x)   BPF_ARCH=s390;    BPF_TARGET=s390x-linux-gnu        ;; \
+        ppc64le) BPF_ARCH=powerpc; BPF_TARGET=powerpc64le-linux-gnu  ;; \
+        *)       BPF_ARCH=x86;     BPF_TARGET=x86_64-linux-gnu       ;; \
+    esac; \
+    printf 'BPF_ARCH=%s\nBPF_TARGET=%s\nARCH=%s\n' "$BPF_ARCH" "$BPF_TARGET" "$ARCH" > /build/.build_env; \
+    echo "[arch] detected ARCH=$ARCH  BPF_ARCH=$BPF_ARCH  BPF_TARGET=$BPF_TARGET"
+
+# ── Generate vmlinux.h ────────────────────────────────────────────────
+# During 'docker build' /sys is not mounted, so we use the pre-shipped
+# include/vmlinux.h that is part of the repository.  CO-RE relocations
+# will adapt the compiled BPF bytecode to the host kernel's actual type
+# layout at program-load time using the host BTF.
+RUN set -e; \
+    mkdir -p build/skel; \
+    if [ -f /sys/kernel/btf/vmlinux ]; then \
+        echo "[BTF] generating vmlinux.h from running kernel"; \
+        /usr/local/bin/bpftool btf dump file /sys/kernel/btf/vmlinux format c > include/vmlinux.h; \
+        echo "[BTF] done: $(wc -l < include/vmlinux.h) lines"; \
+    elif [ -f include/vmlinux.h ]; then \
+        echo "[BTF] using pre-shipped vmlinux.h: $(wc -l < include/vmlinux.h) lines"; \
+        echo "[BTF] CO-RE will relocate to host kernel BTF at load time"; \
+    else \
+        echo "[BTF] ERROR: include/vmlinux.h missing and /sys/kernel/btf/vmlinux unavailable"; \
+        exit 1; \
+    fi
+
+# ── Compile eBPF programs (clang → BPF ELF) ──────────────────────────
+# IMPORTANT: Do NOT use multi-line string assignments here.
+# In a Dockerfile RUN block, a trailing \ joins the NEXT line at the
+# Docker layer level (before the shell sees it). Splitting a quoted
+# string across lines causes the continuation characters inside the
+# quotes to become literal newlines — the shell then sees the second
+# line as a bare command and fails.  All flag strings must be single-line.
+RUN set -e; \
+    . /build/.build_env; \
+    SYS_INC=""; \
+    if [ -d "/usr/include/${BPF_TARGET}" ]; then SYS_INC="-I/usr/include/${BPF_TARGET}"; fi; \
+    CFLAGS_BPF="-g -O2 -Wall -target bpf -D__TARGET_ARCH_${BPF_ARCH} -I/build/include ${SYS_INC} -mcpu=v3"; \
+    echo "[eBPF] CFLAGS: $CFLAGS_BPF"; \
+    for src in ebpf/*.bpf.c; do \
+        name=$(basename "$src" .bpf.c); \
+        echo "  [eBPF] compiling $src"; \
+        clang $CFLAGS_BPF -c "$src" -o "build/${name}.bpf.o"; \
+        llvm-strip -g "build/${name}.bpf.o"; \
+        echo "  [SKEL] generating build/skel/${name}.skel.h"; \
+        /usr/local/bin/bpftool gen skeleton "build/${name}.bpf.o" > "build/skel/${name}.skel.h"; \
+    done; \
+    echo "[eBPF] all programs compiled"
+
+# ── Compile userspace sources (gcc) ───────────────────────────────────
+# Same single-line flag rule applies.
+RUN set -e; \
+    . /build/.build_env; \
+    SYS_INC=""; \
+    if [ -d "/usr/include/${BPF_TARGET}" ]; then SYS_INC="-I/usr/include/${BPF_TARGET}"; fi; \
+    CFLAGS_CC="-g -O2 -Wall -Wextra -Werror -I/build/include -I/build/build/skel ${SYS_INC}"; \
+    echo "[CC] CFLAGS: $CFLAGS_CC"; \
+    OBJS=""; \
+    for src in src/*.c; do \
+        obj="build/$(basename "$src" .c).o"; \
+        echo "  [CC] $src -> $obj"; \
+        gcc $CFLAGS_CC -c "$src" -o "$obj"; \
+        OBJS="$OBJS $obj"; \
+    done; \
+    echo "  [LD] linking dc_monitor"; \
+    gcc $OBJS -lbpf -lelf -lz -lpthread -o build/dc_monitor; \
+    echo "  [OK] build/dc_monitor ready ($(du -sh build/dc_monitor | cut -f1))"
+
+# ── Stage 2: Runtime ──────────────────────────────────────────────────
+#
+# Minimal runtime image.  Only the binary + entrypoint are copied in.
+# libbpf1 and libelf1 are required at runtime for BPF map/program syscalls.
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libelf1        \
+        libbpf1        \
+        iproute2       \
+        procps         \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy the compiled binary
+COPY --from=builder /build/build/dc_monitor /usr/local/bin/dc_monitor
+
+# Copy the entrypoint script
+COPY docker/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# ── Runtime metadata ──────────────────────────────────────────────────
+# Environment variables (override in docker-compose.yml or on CLI):
+#   MONITOR_IFACE   – interface to monitor (empty = auto-detect)
+#   MONITOR_PORT    – Prometheus port       (default 9900)
+#   MONITOR_POLL_MS – poll interval in ms   (default 1000)
+#   MONITOR_VERBOSE – set "1" for debug logs
+
+ENV MONITOR_PORT=9900
+ENV MONITOR_POLL_MS=1000
+ENV MONITOR_IFACE=""
+ENV MONITOR_VERBOSE=""
+
+# Must run privileged (eBPF requires CAP_BPF + CAP_NET_ADMIN + CAP_SYS_ADMIN)
+ENTRYPOINT ["/entrypoint.sh"]
